@@ -1,0 +1,305 @@
+#include <LiquidCrystal_I2C.h>
+#include <EEPROM.h>
+
+// Pin Definitions
+#define COIN_PIN      2    // Interrupt pin untuk sensor koin
+#define RELAY_PIN     3    // Kontrol relay
+#define BUZZER_PIN    4    // Buzzer
+#define BUTTON_ADD    5    // Tombol tambah waktu
+#define BUTTON_RESET  6    // Tombol reset
+#define LED_ACTIVE    7    // LED status aktif
+
+// Settings
+#define TIME_PER_COIN     300    // 5 menit per koin (dalam detik)
+#define MAX_TIME          7200   // Maksimal 2 jam
+#define PULSES_PER_COIN   1      // Pulse per koin
+
+// Global Variables
+volatile int coinPulses = 0;
+int coinCount = 0;
+unsigned long timeRemaining = 0;
+bool isActive = false;
+bool lastAddState = HIGH;
+bool lastResetState = HIGH;
+
+// LCD Setup
+LiquidCrystal_I2C lcd(0x27, 16, 2); // Alamat I2C LCD
+
+// Timer Variables
+unsigned long lastSecond = 0;
+unsigned long lastDebounceTime = 0;
+const unsigned long debounceDelay = 50;
+
+void setup() {
+  // Initialize pins
+  pinMode(COIN_PIN, INPUT_PULLUP);
+  pinMode(RELAY_PIN, OUTPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+  pinMode(BUTTON_ADD, INPUT_PULLUP);
+  pinMode(BUTTON_RESET, INPUT_PULLUP);
+  pinMode(LED_ACTIVE, OUTPUT);
+  
+  // Initialize LCD
+  lcd.init();
+  lcd.backlight();
+  
+  // Attach interrupt for coin sensor
+  attachInterrupt(digitalPinToInterrupt(COIN_PIN), coinInterrupt, FALLING);
+  
+  // Load settings from EEPROM
+  loadSettings();
+  
+  // Startup sequence
+  startupAnimation();
+}
+
+void loop() {
+  // 1-second timer
+  if (millis() - lastSecond >= 1000) {
+    if (isActive && timeRemaining > 0) {
+      timeRemaining--;
+    }
+    lastSecond = millis();
+  }
+  
+  // Check time expiration
+  if (isActive && timeRemaining == 0) {
+    stopTimer();
+  }
+  
+  // Handle buttons
+  handleButtons();
+  
+  // Update display
+  updateDisplay();
+  
+  // Small delay untuk stability
+  delay(10);
+}
+
+// Interrupt Service Routine untuk coin sensor
+void coinInterrupt() {
+  static unsigned long lastInterruptTime = 0;
+  unsigned long interruptTime = millis();
+  
+  // Debounce interrupt
+  if (interruptTime - lastInterruptTime > 100) {
+    coinPulses++;
+    
+    if (coinPulses >= PULSES_PER_COIN) {
+      processCoin();
+      coinPulses = 0;
+    }
+  }
+  lastInterruptTime = interruptTime;
+}
+
+void processCoin() {
+  timeRemaining += TIME_PER_COIN;
+  coinCount++;
+  
+  if (!isActive && timeRemaining > 0) {
+    startTimer();
+  }
+  
+  // Limit maximum time
+  if (timeRemaining > MAX_TIME) {
+    timeRemaining = MAX_TIME;
+  }
+  
+  beep(1);
+  saveSettings();
+  
+  // Display coin accepted
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("COIN ACCEPTED!");
+  lcd.setCursor(0, 1);
+  lcd.print("TIME ADDED: 5MIN");
+  delay(1500);
+}
+
+void startTimer() {
+  isActive = true;
+  digitalWrite(RELAY_PIN, HIGH);
+  digitalWrite(LED_ACTIVE, HIGH);
+  beep(2);
+}
+
+void stopTimer() {
+  isActive = false;
+  digitalWrite(RELAY_PIN, LOW);
+  digitalWrite(LED_ACTIVE, LOW);
+  beep(3);
+  
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("*** TIME UP! ***");
+  lcd.setCursor(0, 1);
+  lcd.print("INSERT COIN...");
+  delay(3000);
+  
+  coinCount = 0;
+  saveSettings();
+}
+
+void handleButtons() {
+  // Button Add Time
+  bool currentAddState = digitalRead(BUTTON_ADD);
+  if (currentAddState == LOW && lastAddState == HIGH) {
+    if (millis() - lastDebounceTime > debounceDelay) {
+      if (!isActive) {
+        timeRemaining += 300; // Tambah 5 menit
+        coinCount++;
+        beep(1);
+        saveSettings();
+        
+        lcd.clear();
+        lcd.setCursor(0, 0);
+        lcd.print("MANUAL TIME ADD");
+        lcd.setCursor(0, 1);
+        lcd.print("+5 MINUTES");
+        delay(1500);
+      }
+    }
+    lastDebounceTime = millis();
+  }
+  lastAddState = currentAddState;
+  
+  // Button Reset
+  bool currentResetState = digitalRead(BUTTON_RESET);
+  if (currentResetState == LOW && lastResetState == HIGH) {
+    if (millis() - lastDebounceTime > debounceDelay) {
+      timeRemaining = 0;
+      coinCount = 0;
+      isActive = false;
+      digitalWrite(RELAY_PIN, LOW);
+      digitalWrite(LED_ACTIVE, LOW);
+      beep(2);
+      saveSettings();
+      
+      lcd.clear();
+      lcd.setCursor(0, 0);
+      lcd.print("SYSTEM RESET");
+      lcd.setCursor(0, 1);
+      lcd.print("READY FOR COINS");
+      delay(1500);
+    }
+    lastDebounceTime = millis();
+  }
+  lastResetState = currentResetState;
+}
+
+void updateDisplay() {
+  static unsigned long lastDisplayUpdate = 0;
+  static bool displayState = false;
+  
+  if (millis() - lastDisplayUpdate > 500) { // Update setiap 500ms
+    lcd.clear();
+    
+    if (isActive && timeRemaining > 0) {
+      // Display waktu aktif
+      displayActiveTime();
+    } else {
+      // Display standby
+      displayStandby();
+    }
+    
+    lastDisplayUpdate = millis();
+    displayState = !displayState;
+  }
+}
+
+void displayActiveTime() {
+  unsigned long hours = timeRemaining / 3600;
+  unsigned long minutes = (timeRemaining % 3600) / 60;
+  unsigned long seconds = timeRemaining % 60;
+  
+  lcd.setCursor(0, 0);
+  lcd.print("TIME: ");
+  if (hours > 0) {
+    lcd.print(hours);
+    lcd.print("h ");
+  }
+  lcd.print(minutes);
+  lcd.print("m ");
+  lcd.print(seconds);
+  lcd.print("s");
+  
+  lcd.setCursor(0, 1);
+  lcd.print("COINS:");
+  lcd.print(coinCount);
+  lcd.print(" RELAY:ON");
+}
+
+void displayStandby() {
+  lcd.setCursor(0, 0);
+  lcd.print("*** WELCOME ***");
+  lcd.setCursor(0, 1);
+  lcd.print("INSERT COIN ");
+  
+  // Blinking cursor effect
+  static unsigned long lastBlink = 0;
+  static bool blinkState = false;
+  
+  if (millis() - lastBlink > 500) {
+    lcd.setCursor(13, 1);
+    if (blinkState) {
+      lcd.print(">");
+    } else {
+      lcd.print(" ");
+    }
+    blinkState = !blinkState;
+    lastBlink = millis();
+  }
+}
+
+void beep(int times) {
+  for (int i = 0; i < times; i++) {
+    digitalWrite(BUZZER_PIN, HIGH);
+    delay(100);
+    digitalWrite(BUZZER_PIN, LOW);
+    if (times > 1) delay(100);
+  }
+}
+
+void startupAnimation() {
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("COIN TIMER BOX");
+  lcd.setCursor(0, 1);
+  lcd.print("ARDUINO V1.0");
+  
+  // LED dan buzzer test
+  for (int i = 0; i < 3; i++) {
+    digitalWrite(LED_ACTIVE, HIGH);
+    digitalWrite(BUZZER_PIN, HIGH);
+    delay(100);
+    digitalWrite(LED_ACTIVE, LOW);
+    digitalWrite(BUZZER_PIN, LOW);
+    delay(100);
+  }
+  
+  delay(2000);
+  lcd.clear();
+}
+
+void saveSettings() {
+  // Save to EEPROM
+  EEPROM.put(0, timeRemaining);
+  EEPROM.put(4, coinCount);
+  EEPROM.put(8, isActive);
+}
+
+void loadSettings() {
+  // Load from EEPROM
+  EEPROM.get(0, timeRemaining);
+  EEPROM.get(4, coinCount);
+  EEPROM.get(8, isActive);
+  
+  // Jika waktu masih ada, aktifkan relay
+  if (isActive && timeRemaining > 0) {
+    digitalWrite(RELAY_PIN, HIGH);
+    digitalWrite(LED_ACTIVE, HIGH);
+  }
+}
